@@ -54,7 +54,7 @@ python after_change.py path/to/Ausgrid_solar_home_data.zip ukgds
 python figures.py
 ```
 
-The third line runs one feeder in about ten minutes. The fourth runs all eleven in about two hours and writes `after_change_results.csv`. The one-feeder run was repeated on a second computer (Windows instead of Linux) and gave identical numbers in all 159 rows.
+The third line runs one feeder in about ten minutes. The fourth runs all eleven in two to three hours, needs about 1.5 GB of free memory and writes `after_change_results.csv`. If it stops, the same line goes on with the next feeder. The full run was repeated on a second computer (Windows instead of Linux), see `after_change_results_windows.csv`. 1,719 of the 1,749 rows are identical. The other 30 belong to the test with the load spread over ten nearby buses, on two feeders. Some buses there are equally near and were picked in another order. The share of missed voltages differs by at most 0.3 percentage points in these rows.
 
 `check_power_flow.py` compares the power flow with pandapower. The largest difference on the eleven feeders is below 0.000000001 per unit.
 

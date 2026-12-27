@@ -5,11 +5,11 @@ the substation, three voltage meters, and last year's load data. Then a new load
 standard one and a small neural network, have to find every bus below the voltage limit. Each is prepared in two ways:
 with last year's data only, or for a new load that could appear at any bus.
 
-Run:   python after_change.py path/to/Ausgrid_solar_home_data.zip path/to/ukgds            all feeders, about two hours
+Run:   python after_change.py path/to/Ausgrid_solar_home_data.zip path/to/ukgds            all feeders, two to three hours
        python after_change.py path/to/Ausgrid_solar_home_data.zip path/to/ukgds "OHa 2"    one feeder, about ten minutes
 Needs: numpy, pandas, xlrd, numba, scikit-learn. ukgds is a copy of https://github.com/sedg/ukgds
 """
-import sys, time, zipfile, warnings
+import os, sys, time, zipfile, warnings
 from collections import defaultdict
 from glob import glob
 from types import SimpleNamespace
@@ -114,19 +114,19 @@ def standard(net, mean, C, meters, z):
 # ---------- one feeder ----------
 def study(net, use, solar, seed, count, cases, placements=("for change",)):
     p, q = bus_loads(net, use, solar, seed); n, rng = net.n, np.random.default_rng(seed); when = pd.date_range("2011-07-01", periods=len(p), freq="30min")
-    slot = np.asarray((when.month - 1) * 48 + when.hour * 2 + when.minute // 30); x = np.hstack([p, q]); typical = np.zeros((576, 2 * n))
-    np.add.at(typical, slot[:YEAR], x[:YEAR]); typical /= np.bincount(slot[:YEAR])[:, None]                        # typical day of each month
-    last_year = np.cov((x[:YEAR] - typical[slot[:YEAR]]).T); change = last_year + new_load(net, SIZE); usual = voltages(net, typical[:, :n] + 1j * typical[:, n:])
+    slot = np.asarray((when.month - 1) * 48 + when.hour * 2 + when.minute // 30); x = np.hstack([p[:YEAR], q[:YEAR]]); typical = np.zeros((576, 2 * n))
+    np.add.at(typical, slot[:YEAR], x); typical /= np.bincount(slot[:YEAR])[:, None]                        # typical day of each month
+    last_year = np.cov((x - typical[slot[:YEAR]]).T); change = last_year + new_load(net, SIZE); usual = voltages(net, typical[:, :n] + 1j * typical[:, n:]); del x
     evening = np.flatnonzero((when.hour >= 17) & (when.hour < 23)).reshape(-1, 12); one, two = evening[:365], evening[365:]; past = MEMORY * 12
 
     def readings(t, extra, meters, Z=None, noise=METER):
         """True voltages and noisy readings at half hours t [case, time] with an extra load [case, time, bus]."""
-        S = (p + 1j * q)[t] + extra; v = voltages(net, S, Z); e = rng.normal(size=(*t.shape, len(meters) + 2)); h = HEAD * net.P.sum()
+        S = p[t] + 1j * q[t] + extra; v = voltages(net, S, Z); e = rng.normal(size=(*t.shape, len(meters) + 2)); h = HEAD * net.P.sum()
         return v, np.concatenate([v[..., meters] + noise * e[..., 2:], S.real.sum(-1)[..., None] + h * e[..., :1], S.imag.sum(-1)[..., None] + h * e[..., 1:2]], -1)
 
     def features(t, z, meters, memory=1):
         """What the network sees: how far each reading is from a typical day, now and on average over the past week."""
-        base = np.concatenate([usual[slot[t]][..., meters], typical[slot[t], :n].sum(-1)[..., None], typical[slot[t], n:].sum(-1)[..., None]], -1)
+        base = np.hstack([usual[:, meters], typical[:, :n].sum(1)[:, None], typical[:, n:].sum(1)[:, None]])[slot[t]]
         d = (z - base) / np.r_[np.full(len(meters), .01), [net.P.sum()] * 2]; return np.concatenate([d[:, past:], np.broadcast_to(memory * d[:, :past].mean(1, keepdims=True), d[:, past:].shape)], -1)
 
     def train(meters, changes, memory=1, examples=1500, times=30):
@@ -137,9 +137,9 @@ def study(net, use, solar, seed, count, cases, placements=("for change",)):
             size, bus = rng.uniform(0, 1.5 * SIZE, (examples, 1)) * level * (1 + .2j), rng.integers(0, n, examples)
         extra = lambda i: size[i][..., None] * np.eye(n)[bus[i]][:, None] if changes else 0
         lines = lambda: net.Z * np.exp(rng.normal(0, .1, n) + rng.normal(0, .05)) if changes else None           # the line data may be wrong too
-        v, z = (np.concatenate(a) for a in zip(*[readings(t[i], extra(i), meters, lines()) for i in np.array_split(np.arange(examples), 50)]))
-        f = features(t, z, meters, memory); y = (v[:, past:] - usual[slot[t[:, past:]]]) * 100
-        return MLPRegressor(hidden_layer_sizes=(256, 256), batch_size=512, learning_rate_init=2e-3, max_iter=40, early_stopping=True, n_iter_no_change=6, random_state=seed).fit(f.reshape(-1, f.shape[-1]), y.reshape(-1, n))
+        parts = (readings(t[i], extra(i), meters, lines()) for i in np.array_split(np.arange(examples), 50)); v, z = map(np.concatenate, zip(*[(v[:, past:].copy(), z) for v, z in parts]))
+        f = features(t, z, meters, memory); v -= usual[slot[t[:, past:]]]; v *= 100
+        return MLPRegressor(hidden_layer_sizes=(256, 256), batch_size=512, learning_rate_init=2e-3, max_iter=40, early_stopping=True, n_iter_no_change=6, random_state=seed).fit(f.reshape(-1, f.shape[-1]), v.reshape(-1, n))
 
     buses = np.unique(np.linspace(0, n - 1, PLACES).astype(int)); t = np.r_[two[:MEMORY].ravel(), two[MEMORY:][np.linspace(0, len(two) - MEMORY - 1, EVENINGS).astype(int)].ravel()]
     t = np.broadcast_to(t, (len(buses), len(t))); k = np.arange(len(buses)); far = np.diag(net.R)[:, None] + np.diag(net.R) - 2 * net.R; rows = []
@@ -165,13 +165,14 @@ def study(net, use, solar, seed, count, cases, placements=("for change",)):
         nets = {"network, last year": (train(meters, False), 1), "network, prepared for change": (train(meters, True), 1)}
         if len(cases) > 1: nets["prepared network without memory"] = train(meters, True, 0), 0
         for case in cases:
-            extra, Z, noise = new(case); v, z = readings(t, extra, meters, Z, noise); v, now, mean = v[:, past:], slot[t[:, past:]], typical[slot[t[:, past:]]]
+            extra, Z, noise = new(case); v, z = readings(t, extra, meters, Z, noise); del extra; v, now, mean = v[:, past:], slot[t[:, past:]], typical[slot[t[:, past:]]]
             guess = {"standard, last year": standard(net, mean, last_year, meters, z[:, past:]), "standard, prepared for change": standard(net, mean, change, meters, z[:, past:])}
             guess |= {name: m.predict(features(t, z, meters, memory).reshape(v.shape[0] * v.shape[1], -1)).reshape(v.shape) / 100 + usual[now] for name, (m, memory) in nets.items()}
             for name, g in guess.items():
                 low, alarm = v < LIMIT - BAND, g < LIMIT; missed, bad = (low & ~alarm).sum((1, 2)), low.sum((1, 2)); enough = bad >= 20
                 rows.append((seed, placement, count, case, name, 100 * missed.sum() / max(bad.sum(), 1), 100 * (missed[enough] / bad[enough]).max(initial=0),
                              100 * (alarm & (v > LIMIT + BAND)).sum() / max(alarm.sum(), 1), 1000 * np.sqrt(((v - g) ** 2).mean()), bad.sum(), 100 * low.mean()))
+            del v, z, mean, guess, g, low, alarm                                                                 # the big arrays of this case
     return rows
 
 
@@ -182,14 +183,15 @@ COLUMNS = ["feeder", "seed", "placement", "meters", "case", "estimator", "missed
 
 
 def main(zip_path, folder, only=None):
-    use, solar = homes(zip_path); nets, rows, t0 = feeders(folder), [], time.time(); print({k: v.n for k, v in nets.items()})
+    out = "one_feeder.csv" if only else "after_change_results.csv"; part = out + ".part"; use, solar = homes(zip_path); nets, t0 = feeders(folder), time.time(); print({k: v.n for k, v in nets.items()})
+    rows = pd.read_csv(part).values.tolist() if os.path.exists(part) else []                                                    # a stopped run goes on with the next feeder
     for name, net in nets.items():
-        if only and name != only: continue
+        if (only and name != only) or name in {r[0] for r in rows}: continue
         for seed in SEEDS: rows += [(name, *r) for r in study(net, use, solar, seed, 3, CASES)]                                       # main test and stress tests
         rows += [(name, *r) for r in study(net, use, solar, SEEDS[0], 3, CASES[:1], ("for last year", "random"))]                    # other places for the meters
         for c in COUNTS: rows += [(name, *r) for r in study(net, use, solar, SEEDS[0], c, CASES[:1])]                                # other numbers of meters
-        print(f"{name}: done after {(time.time() - t0) / 60:.0f} min", flush=True)
-    d = pd.DataFrame(rows, columns=COLUMNS).round(3); d.to_csv("one_feeder.csv" if only else "after_change_results.csv", index=False); report(d)
+        pd.DataFrame(rows, columns=COLUMNS).round(3).to_csv(part, index=False); print(f"{name}: done after {(time.time() - t0) / 60:.0f} min", flush=True)
+    os.replace(part, out); report(pd.read_csv(out))
 
 
 def report(d):
