@@ -2,4 +2,4 @@ __pycache__/
 *.zip
 *.part
 ukgds/
-one_feeder.csv
+one_feeder*.csv
